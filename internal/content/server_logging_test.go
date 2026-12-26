@@ -3,12 +3,50 @@ package content
 import (
 	"bytes"
 	"encoding/json/v2"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
+
+type logCapture struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	written chan struct{}
+}
+
+func (c *logCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	n, err := c.buf.Write(p)
+	c.mu.Unlock()
+	select {
+	case c.written <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (c *logCapture) Bytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return bytes.Clone(c.buf.Bytes())
+}
+
+func (c *logCapture) String() string {
+	return string(c.Bytes())
+}
+
+func (c *logCapture) waitForEntry(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.written:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for request log entry; captured so far: %s", c.String())
+	}
+}
 
 func TestHTTPRequestLogging(t *testing.T) {
 	backend := http.NewServeMux()
@@ -29,10 +67,10 @@ func TestHTTPRequestLogging(t *testing.T) {
 	backendServer := httptest.NewServer(backend)
 	defer backendServer.Close()
 
-	var logs bytes.Buffer
+	logs := &logCapture{written: make(chan struct{}, 16)}
 	originalOutput := log.Writer()
 	originalFlags := log.Flags()
-	log.SetOutput(&logs)
+	log.SetOutput(logs)
 	log.SetFlags(0)
 	defer func() {
 		log.SetOutput(originalOutput)
@@ -54,15 +92,23 @@ func TestHTTPRequestLogging(t *testing.T) {
 	defer server.Close()
 
 	callMCP(t, server.URL, 1, map[string]any{"name": "search", "arguments": map[string]any{"query": "find configuration", "source": "Acme/widgets@main"}})
+	logs.waitForEntry(t)
 	callMCP(t, server.URL, 2, map[string]any{"name": "search", "arguments": map[string]any{"query": ""}})
+	logs.waitForEntry(t)
 	response, err := http.Get(server.URL + "/not-found")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, response.Body); err != nil {
+		response.Body.Close()
 		t.Fatal(err)
 	}
 	response.Body.Close()
 	if response.StatusCode != http.StatusNotFound {
 		t.Fatalf("not-found status = %d, want 404", response.StatusCode)
 	}
+	logs.waitForEntry(t)
+	server.Close()
 
 	lines := bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte{'\n'})
 	if len(lines) != 3 {
@@ -116,6 +162,9 @@ func callMCP(t *testing.T, serverURL string, id int, params map[string]any) {
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
+	if _, err := io.Copy(io.Discard, response.Body); err != nil {
+		t.Fatal(err)
+	}
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", response.StatusCode)
 	}
